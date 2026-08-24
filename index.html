@@ -158,7 +158,8 @@
   @media print{
     * { -webkit-print-color-adjust:exact !important; print-color-adjust:exact !important; }
     .tabs, .search-box, #suggest, .hint, .list-search, .print-btn, .email-btn, .toast, .report-toggle-btn { display:none !important; }
-    .panel{ display:block !important; }
+    .panel{ display:none !important; }
+    .panel.active{ display:block !important; }
     .scroll-table{ max-height:none !important; overflow:visible !important; }
     body{ background:#fff !important; }
     .wrap{ box-shadow:none !important; max-width:100% !important; }
@@ -253,10 +254,10 @@
   <!-- TAB 1: LOOKUP -->
   <div class="panel active" id="panel-lookup">
     <div class="info-box" style="margin-bottom:16px;">
-      사업자등록증(또는 홈택스)에 표기된 <b>업종코드 6자리</b>를 입력하세요. 업종명 일부만 입력해도 검색됩니다. (예: 011000, 또는 "한식")
+      사업자등록증(또는 홈택스)에 표기된 <b>업종코드 6자리</b>, <b>표준산업분류 세세분류 코드 5자리</b>, 또는 업종명 일부를 입력하면 검색됩니다. (예: 722000, 29132, 또는 "한식")
     </div>
     <div class="search-box">
-      <input type="text" id="codeInput" placeholder="업종코드 6자리 또는 업종명을 입력하세요 (예: 722000, 소프트웨어, 한식)" autocomplete="off">
+      <input type="text" id="codeInput" placeholder="업종코드 6자리, 표준산업분류코드 5자리, 또는 업종명 (예: 722000, 29132, 소프트웨어)" autocomplete="off">
       <button onclick="doSearch()">조회</button>
     </div>
     <div id="suggest"></div>
@@ -366,23 +367,111 @@ function findByCode(q){
   const digits = normalizeCodeQuery(q);
   if (digits.length === 0) return [];
   if (NTS_MAP[digits]) return [[digits, NTS_MAP[digits]]];
-  // partial numeric match (prefix)
+  // partial numeric match (prefix) — scan full table, cap only at render time
   const out = [];
   for (const code in NTS_MAP) {
     if (code.startsWith(digits)) out.push([code, NTS_MAP[code]]);
-    if (out.length >= 30) break;
   }
   return out;
 }
 
+function normalizeText(s){
+  return (s || '').replace(/\s+/g, '').toLowerCase();
+}
+
 function findByName(q){
-  const kw = q.trim();
-  if (!kw) return [];
+  const kwRaw = q.trim();
+  if (!kwRaw) return [];
+  const kwNorm = normalizeText(kwRaw);
+  const tokens = kwRaw.split(/\s+/).filter(Boolean).map(normalizeText).filter(Boolean);
   const out = [];
   for (const code in NTS_MAP) {
     const rec = NTS_MAP[code];
-    if (rec.n && rec.n.includes(kw)) out.push([code, rec]);
-    if (out.length >= 40) break;
+    // 검색 대상: 사업자등록증 업종명 + 연계된 모든 표준산업분류 세세분류명 + 국세청 참고사항
+    let hay = rec.n || '';
+    (rec.k || []).forEach(k => { hay += ' ' + (k.kn || '') + ' ' + (k.note || ''); });
+    const hayNorm = normalizeText(hay);
+    var match = hayNorm.includes(kwNorm);
+    if (!match && tokens.length > 1) match = tokens.every(function(t){ return hayNorm.includes(t); });
+    if (match) out.push([code, rec]);
+  }
+  return out;
+}
+
+/* ── 표준산업분류(KSIC) 세세분류 코드로 검색 ──
+   ELIG_ITEMS(727개 대상업종)에는 코드→이름이 직접 있고,
+   대상업종이 아닌 KSIC 코드는 NTS_MAP의 연계 정보(k[].c)에서 이름을 역으로 찾는다. */
+function findKsicExact(digits){
+  const e = ELIG_ITEMS[digits];
+  if (e) return { code: digits, name: e.n, eligible: true, l: e.l, cat: e.c, note: e.note };
+  for (const code in NTS_MAP) {
+    const rec = NTS_MAP[code];
+    for (const k of (rec.k || [])) {
+      if ((k.c || '').replace('+', '') === digits) {
+        return { code: digits, name: k.kn || rec.n, eligible: false };
+      }
+    }
+  }
+  return null;
+}
+
+function findByKsicPrefix(digits){
+  if (!digits) return [];
+  const seen = {};
+  const out = [];
+  for (const c in ELIG_ITEMS) {
+    if (c.indexOf(digits) === 0 && !seen[c]) { seen[c] = true; out.push([c, ELIG_ITEMS[c].n, true]); }
+  }
+  for (const code in NTS_MAP) {
+    const rec = NTS_MAP[code];
+    (rec.k || []).forEach(function(k){
+      const kc = (k.c || '').replace('+', '');
+      if (kc.indexOf(digits) === 0 && !seen[kc]) {
+        seen[kc] = true;
+        out.push([kc, k.kn || rec.n, !!ELIG_ITEMS[kc]]);
+      }
+    });
+  }
+  return out;
+}
+
+/* ── 유사도 기반 보조 검색 (2-gram 겹침) ──
+   실제 사업자등록증의 "종목"란은 "기계및기계부품", "공기압축기"처럼
+   표준산업분류 공식 명칭과 띄어쓰기/단어 구성이 달라 완전일치하지 않는 경우가 많다.
+   정확검색(findByName)에서 결과가 0건일 때만 보조로 사용한다. */
+function bigrams(s){
+  var out = [];
+  for (var i = 0; i < s.length - 1; i++) out.push(s.substr(i, 2));
+  return out;
+}
+
+function findByNameFuzzy(q){
+  const kwNorm = normalizeText(q);
+  if (kwNorm.length < 2) return [];
+  const qGrams = bigrams(kwNorm);
+  if (qGrams.length === 0) return [];
+  const scored = [];
+  for (const code in NTS_MAP) {
+    const rec = NTS_MAP[code];
+    let hay = rec.n || '';
+    (rec.k || []).forEach(function(k){ hay += ' ' + (k.kn || '') + ' ' + (k.note || ''); });
+    const hayNorm = normalizeText(hay);
+    let hits = 0;
+    qGrams.forEach(function(g){ if (hayNorm.indexOf(g) !== -1) hits++; });
+    const ratio = hits / qGrams.length;
+    if (ratio >= 0.5) scored.push([code, rec, ratio]);
+  }
+  scored.sort(function(a, b){ return b[2] - a[2]; });
+  return scored.map(function(x){ return [x[0], x[1]]; });
+}
+
+function relatedNtsCodes(ksicDigits){
+  const out = [];
+  for (const code in NTS_MAP) {
+    const rec = NTS_MAP[code];
+    if ((rec.k || []).some(function(k){ return (k.c || '').replace('+', '') === ksicDigits; })) {
+      out.push([code, rec.n]);
+    }
   }
   return out;
 }
@@ -391,17 +480,31 @@ input.addEventListener('input', () => {
   const q = input.value.trim();
   suggestBox.innerHTML = '';
   if (!q) { suggestBox.style.display = 'none'; return; }
+  const digits = normalizeCodeQuery(q);
   const isNumeric = /^[0-9\-]+$/.test(q);
-  let matches = isNumeric ? findByCode(q) : findByName(q);
-  if (matches.length === 0 && isNumeric) matches = findByName(q);
-  if (matches.length === 0) { suggestBox.style.display = 'none'; return; }
-  matches.slice(0, 25).forEach(([code, rec]) => {
+
+  let rows = []; // {code, label, type, elig}
+  if (isNumeric && digits.length > 0) {
+    findByCode(q).forEach(([code, rec]) => rows.push({ code: code, label: rec.n || '', type: 'nts' }));
+    if (digits.length <= 5) {
+      findByKsicPrefix(digits).forEach(([code, name, elig]) => rows.push({ code: code, label: name, type: 'ksic', elig: elig }));
+    }
+  }
+  if (rows.length === 0 && !isNumeric) {
+    findByName(q).forEach(([code, rec]) => rows.push({ code: code, label: rec.n || '', type: 'nts' }));
+  }
+  if (rows.length === 0) { suggestBox.style.display = 'none'; return; }
+
+  rows.slice(0, 25).forEach((r) => {
     const div = document.createElement('div');
-    div.innerHTML = `<span class="code">${code}</span>${rec.n || ''}`;
+    const prefix = r.type === 'ksic'
+      ? '<span class="code" style="background:#fdf6e3;color:#8a6d00;border-radius:4px;padding:1px 6px;">표준산업분류</span> '
+      : '';
+    div.innerHTML = `${prefix}<span class="code">${r.code}</span>${r.label || ''}`;
     div.addEventListener('click', () => {
-      input.value = code;
+      input.value = r.code;
       suggestBox.style.display = 'none';
-      runLookup(code);
+      if (r.type === 'ksic') runLookupByKsic(r.code); else runLookup(r.code);
     });
     suggestBox.appendChild(div);
   });
@@ -420,28 +523,70 @@ function doSearch(){
   const q = input.value.trim();
   if (!q) return;
   const digits = normalizeCodeQuery(q);
-  if (digits.length === 6 && NTS_MAP[digits]) { runLookup(digits); return; }
-  // try exact-ish: if numeric and found via prefix with single result
-  if (/^[0-9\-]+$/.test(q)) {
-    const m = findByCode(q);
-    if (m.length === 1) { runLookup(m[0][0]); return; }
-    if (m.length > 1) { renderMultiChoice(m); return; }
+  const isNumeric = /^[0-9\-]+$/.test(q);
+
+  // 1) 6자리 숫자 → 사업자등록증 업종코드 정확 일치
+  if (isNumeric && digits.length === 6 && NTS_MAP[digits]) { runLookup(digits); return; }
+
+  // 2) 5자리 숫자 → 표준산업분류(KSIC) 세세분류 코드 정확 일치
+  if (isNumeric && digits.length === 5) {
+    const exact = findKsicExact(digits);
+    if (exact) { runLookupByKsic(digits); return; }
   }
+
+  // 3) 그 외 숫자 입력 → 사업자등록증 업종코드 + 표준산업분류 코드 통합 부분일치
+  if (isNumeric) {
+    const ntsMatches = findByCode(q);
+    const ksicMatches = findByKsicPrefix(digits);
+    const total = ntsMatches.length + ksicMatches.length;
+    if (total === 1) {
+      if (ntsMatches.length === 1) { runLookup(ntsMatches[0][0]); return; }
+      runLookupByKsic(ksicMatches[0][0]); return;
+    }
+    if (total > 1) { renderMultiChoiceCombined(ntsMatches, ksicMatches); return; }
+  }
+
+  // 4) 업종명 텍스트 검색 (공백 무시 + 다중 키워드 AND 매칭, 표준산업분류명까지 폭넓게 검색)
   const byName = findByName(q);
   if (byName.length === 1) { runLookup(byName[0][0]); return; }
   if (byName.length > 1) { renderMultiChoice(byName); return; }
-  resultArea.innerHTML = `<div class="empty-msg">일치하는 업종코드를 찾지 못했습니다. 코드 6자리 또는 업종명 일부를 다시 확인해주세요.</div>`;
+
+  // 5) 정확 일치가 전혀 없을 때만: 유사어 보조 검색 (2-gram 겹침 기반)
+  const fuzzy = findByNameFuzzy(q);
+  if (fuzzy.length > 0) { renderMultiChoice(fuzzy, true); return; }
+
+  resultArea.innerHTML = `<div class="empty-msg">일치하는 업종코드를 찾지 못했습니다. 사업자등록증 업종코드(6자리), 표준산업분류 코드(5자리) 또는 업종명 일부를 다시 확인해주세요.</div>`;
 }
 
-function renderMultiChoice(matches){
-  let html = `<div class="info-box">검색어와 일치하는 업종이 ${matches.length}건 있습니다. 아래에서 선택하세요.</div>`;
+function renderMultiChoice(matches, isFuzzy){
+  let html = isFuzzy
+    ? `<div class="info-box">입력하신 검색어와 정확히 일치하는 업종명은 없어 <b>유사한 업종 ${matches.length}건</b>을 보여드립니다. 정확한 판정을 위해서는 표에서 실제 업종을 선택해 확인해주세요.</div>`
+    : `<div class="info-box">검색어와 일치하는 업종이 ${matches.length}건 있습니다. 아래에서 선택하세요.</div>`;
   html += '<table class="list"><thead><tr><th style="width:80px;">코드</th><th>업종명</th></tr></thead><tbody>';
-  matches.slice(0,50).forEach(([code, rec]) => {
+  matches.slice(0,80).forEach(([code, rec]) => {
     html += `<tr style="cursor:pointer" onclick="runLookup('${code}')"><td class="code-mono">${code}</td><td>${rec.n||''}</td></tr>`;
   });
-  html += '</tbody></table>';
+  if (matches.length > 80) html += `</tbody></table><div class="rc-note">검색어를 조금 더 구체적으로 입력하시면 더 정확하게 좁혀집니다. (총 ${matches.length}건 중 80건 표시)</div>`;
+  else html += '</tbody></table>';
   resultArea.innerHTML = html;
 }
+
+function renderMultiChoiceCombined(ntsMatches, ksicMatches){
+  const total = ntsMatches.length + ksicMatches.length;
+  let html = `<div class="info-box">검색어와 일치하는 업종이 ${total}건 있습니다. 아래에서 선택하세요.</div>`;
+  html += '<table class="list"><thead><tr><th style="width:92px;">구분</th><th style="width:90px;">코드</th><th>업종명</th></tr></thead><tbody>';
+  ntsMatches.slice(0,60).forEach(([code, rec]) => {
+    html += `<tr style="cursor:pointer" onclick="runLookup('${code}')"><td style="white-space:nowrap;">사업자등록</td><td class="code-mono">${code}</td><td>${rec.n||''}</td></tr>`;
+  });
+  ksicMatches.slice(0,60).forEach(([code, name, elig]) => {
+    html += `<tr style="cursor:pointer" onclick="runLookupByKsic('${code}')"><td style="white-space:nowrap;">표준산업분류</td><td class="code-mono">${code}</td><td>${name || ''}${elig ? ' <span class="stat-pill">대상 O</span>' : ''}</td></tr>`;
+  });
+  html += '</tbody></table>';
+  if (total > 120) html += `<div class="rc-note">검색어를 조금 더 구체적으로 입력하시면 더 정확하게 좁혀집니다. (총 ${total}건 중 일부만 표시)</div>`;
+  resultArea.innerHTML = html;
+}
+
+var CAVEAT_NOTE = `<div class="rc-note" style="background:#fdecea;color:#5a3230;font-size:12px;">⚠ 위 판정은 2026.8.3. 발표된 <b>정부 제출안(법제처 심사 전 단계)</b> 기준이며, <b>국회 심의·의결 과정에서 내용이 변경되거나 폐기될 수 있습니다.</b> 이 결과는 참고용 1차 스크리닝일 뿐이며, 실제 의사결정 전에는 반드시 확정 법령·시행령을 재확인하시고 세무사 등 전문가와 상담하시기 바랍니다.</div>`;
 
 function runLookup(code){
   const rec = NTS_MAP[code];
@@ -463,7 +608,31 @@ function runLookup(code){
     if (k.note) html += `<div class="rc-note">📎 국세청 업종코드-표준산업분류 연계 참고사항: ${k.note}</div>`;
     html += `</div>`;
   });
-  html += `<div class="rc-note" style="background:#fdecea;color:#5a3230;font-size:12px;">⚠ 위 판정은 2026.8.3. 발표된 <b>정부 제출안(법제처 심사 전 단계)</b> 기준이며, <b>국회 심의·의결 과정에서 내용이 변경되거나 폐기될 수 있습니다.</b> 이 결과는 참고용 1차 스크리닝일 뿐이며, 실제 의사결정 전에는 반드시 확정 법령·시행령을 재확인하시고 세무사 등 전문가와 상담하시기 바랍니다.</div>`;
+  html += CAVEAT_NOTE;
+  resultArea.innerHTML = html;
+}
+
+/* ── 표준산업분류(KSIC) 코드로 바로 조회했을 때의 결과 화면 ── */
+function runLookupByKsic(ksic){
+  const info = findKsicExact(ksic);
+  if (!info) { resultArea.innerHTML = `<div class="empty-msg">표준산업분류 코드 ${ksic} 에 대한 정보를 찾을 수 없습니다.</div>`; return; }
+  const related = relatedNtsCodes(ksic);
+  let html = `<div class="info-box"><b>입력 표준산업분류(KSIC) 코드:</b> <span class="code-mono">${ksic}</span>${related.length ? ` <span class="stat-pill">연계된 사업자등록증 업종코드 ${related.length}건</span>` : ''}</div>`;
+  html += `<div class="result-card ${info.eligible ? 'ok':'no'}">`;
+  html += `<span class="badge ${info.eligible?'ok':'no'}">${info.eligible ? '✅ 가업상속공제 대상업종 (인정)' : '❌ 대상업종 아님 (제외)'}</span>`;
+  html += `<div class="rc-row"><b>표준산업분류 세세분류 코드:</b> <span class="code-mono">${ksic}</span></div>`;
+  html += `<div class="rc-row"><b>업종명:</b> ${info.name || ''}</div>`;
+  if (info.eligible) {
+    html += `<div class="rc-row"><b>대분류:</b> (${info.l}) ${info.cat}</div>`;
+    if (info.note) html += `<div class="rc-note">⚠ 조건부 인정: ${info.note}</div>`;
+  } else {
+    html += `<div class="rc-note">현재 정부안 727개 대상업종 목록에는 포함되어 있지 않습니다. 다만 중소기업벤처부 지정 <b>백년소상공인</b> 또는 <b>명문장수기업</b>에 해당하는 경우에는 업종요건을 충족한 것으로 간주됩니다. 또한 심사위원회의 공제대상 업종 조정 심사를 통해 예외적으로 인정될 가능성이 있습니다.</div>`;
+  }
+  if (related.length) {
+    html += `<div class="rc-note">📎 참고: 사업자등록증 업종코드 기준으로는 ${related.map(function(r){ return r[0]; }).join(', ')} 등으로 등록됩니다.</div>`;
+  }
+  html += `</div>`;
+  html += CAVEAT_NOTE;
   resultArea.innerHTML = html;
 }
 
@@ -536,6 +705,34 @@ function printWithGuide(){
   showToast('🖨 PDF 저장 시 브라우저 인쇄 대화상자에서 [배경 그래픽] 항목을 켜고 [머리글 및 바닥글]은 해제하시면 더 깔끔하게 저장됩니다.');
   setTimeout(function(){ window.print(); }, 700);
 }
+
+/* ── 인쇄 시 "전체 보고서" iframe이 고정높이(900px)에 잘려 첫 화면만 인쇄되는 문제 방지 ──
+   beforeprint: 펼쳐진 상태라면 iframe 내부 문서의 실제 콘텐츠 높이만큼 iframe을 늘려 전체가 인쇄되도록 함
+   afterprint: 화면 표시용 높이(900px)로 복원 */
+window.addEventListener('beforeprint', function(){
+  var wrap = document.getElementById('reportFrameWrap');
+  var frame = document.getElementById('reportFrame');
+  if (!wrap || !frame || !wrap.classList.contains('show')) return;
+  try {
+    var doc = frame.contentDocument || (frame.contentWindow && frame.contentWindow.document);
+    if (!doc) return;
+    var h = Math.max(
+      doc.documentElement ? doc.documentElement.scrollHeight : 0,
+      doc.body ? doc.body.scrollHeight : 0
+    );
+    if (h > 0) {
+      frame.dataset.origHeight = frame.style.height || '';
+      frame.style.height = h + 'px';
+    }
+  } catch (e) { /* 접근 불가 시 조용히 무시 */ }
+});
+window.addEventListener('afterprint', function(){
+  var frame = document.getElementById('reportFrame');
+  if (frame && frame.dataset.origHeight !== undefined) {
+    frame.style.height = frame.dataset.origHeight || '';
+    delete frame.dataset.origHeight;
+  }
+});
 
 /* ── 이메일용 복사 (클래스 → hex 인라인 스타일 결정론적 변환) ── */
 var CLASS_STYLES = {
